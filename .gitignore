@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Webots: estado de la interfaz (paneles, cámara) y miniaturas generadas por el editor
+worlds/.*.wbproj
+worlds/.*.jpg
+
+# Herramientas locales
+.github/modernize/
+.vscode/
+.idea/
+.claude/settings.local.json
+CLAUDE.md
+
+# Sistema operativo
+Thumbs.db
+desktop.ini
+.DS_Store
