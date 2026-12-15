@@ -3,6 +3,10 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+.pytest_cache/
+
+# Resultados de las corridas (se generan al simular; para publicar una: git add -f results/<corrida>)
+results/
 
 # Webots: estado de la interfaz (paneles, cámara) y miniaturas generadas por el editor
 worlds/.*.wbproj

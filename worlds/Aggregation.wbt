@@ -1547,7 +1547,7 @@ DEF SBOT1 Robot {
       channel 1
     }
     DEF EPUCK_EMITTER Emitter {
-      channel 1
+      channel 2
     }
     DEF EPUCK_SPEAKER Speaker {
     }
@@ -1595,7 +1595,7 @@ DEF SBOT1 Robot {
       0 0 0
     ]
   }
-  controller "sbot1_controller"
+  controller "sbot_controller"
   customData ""
   cpuConsumption 1.11
   remoteControl ""
@@ -3131,7 +3131,7 @@ DEF SBOT2 Robot {
       channel 1
     }
     DEF EPUCK_EMITTER Emitter {
-      channel 1
+      channel 2
     }
     DEF EPUCK_SPEAKER Speaker {
     }
@@ -3179,7 +3179,7 @@ DEF SBOT2 Robot {
       0 0 0
     ]
   }
-  controller "sbot2_controller"
+  controller "sbot_controller"
   customData ""
   cpuConsumption 1.11
   remoteControl ""
@@ -4715,7 +4715,7 @@ DEF SBOT3 Robot {
       channel 1
     }
     DEF EPUCK_EMITTER Emitter {
-      channel 1
+      channel 2
     }
     DEF EPUCK_SPEAKER Speaker {
     }
@@ -4763,7 +4763,7 @@ DEF SBOT3 Robot {
       0 0 0
     ]
   }
-  controller "sbot3_controller"
+  controller "sbot_controller"
   customData ""
   cpuConsumption 1.11
   remoteControl ""
@@ -6299,7 +6299,7 @@ DEF SBOT4 Robot {
       channel 1
     }
     DEF EPUCK_EMITTER Emitter {
-      channel 1
+      channel 2
     }
     DEF EPUCK_SPEAKER Speaker {
     }
@@ -6347,7 +6347,7 @@ DEF SBOT4 Robot {
       0 0 0
     ]
   }
-  controller "sbot4_controller"
+  controller "sbot_controller"
   customData ""
   cpuConsumption 1.11
   remoteControl ""
@@ -7883,7 +7883,7 @@ DEF SBOT5 Robot {
       channel 1
     }
     DEF EPUCK_EMITTER Emitter {
-      channel 1
+      channel 2
     }
     DEF EPUCK_SPEAKER Speaker {
     }
@@ -7931,7 +7931,7 @@ DEF SBOT5 Robot {
       0 0 0
     ]
   }
-  controller "sbot5_controller"
+  controller "sbot_controller"
   customData ""
   cpuConsumption 1.11
   remoteControl ""
@@ -9467,7 +9467,7 @@ DEF SBOT6 Robot {
       channel 1
     }
     DEF EPUCK_EMITTER Emitter {
-      channel 1
+      channel 2
     }
     DEF EPUCK_SPEAKER Speaker {
     }
@@ -9515,7 +9515,7 @@ DEF SBOT6 Robot {
       0 0 0
     ]
   }
-  controller "sbot6_controller"
+  controller "sbot_controller"
   customData ""
   cpuConsumption 1.11
   remoteControl ""
@@ -9523,6 +9523,18 @@ DEF SBOT6 Robot {
   angularVelocity 0.0008479418290945483 -0.0003965605515986311 0.7913085631670713
 }
 Robot {
+  children [
+    Emitter {
+      name "emitter"
+      range -1
+      channel 1
+    }
+    Receiver {
+      name "receiver"
+      channel 2
+    }
+  ]
+  name "supervisor"
   controller "supervisor_controller"
   supervisor TRUE
 }

@@ -1,168 +1,316 @@
-"""supervisor_controller controller."""
+"""Controlador del supervisor: evoluciona o reproduce el comportamiento de agregación.
 
-from controller import Supervisor
-import fitness
-from alggen import GeneticAlgorithm
-import numpy as np
-import tools
- 
-# create the Robot instance.
-robot = Supervisor()
+El modo se elige con ``MODE`` en ``swarm/config.py``:
 
-# get the time step of the current world.
-timestep = int(robot.getBasicTimeStep())
+* ``"evolve"``: crea una corrida nueva (o continúa ``RESUME_RUN``), evalúa cada
+  individuo en la simulación y guarda los resultados en ``results/<corrida>/``.
+* ``"replay"``: carga el mejor individuo de una corrida y lo simula episodio tras
+  episodio, mostrando su fitness, sin evolucionar.
 
-sbot1_node = robot.getFromDef("SBOT1")
-sbot1_translation_field = sbot1_node.getField("translation")
+Al terminar, la simulación queda en pausa.
+"""
 
-sbot2_node = robot.getFromDef("SBOT2")
-sbot2_translation_field = sbot2_node.getField("translation")
+import sys
+from pathlib import Path
 
-sbot3_node = robot.getFromDef("SBOT3")
-sbot3_translation_field = sbot3_node.getField("translation")
+# Permite importar el paquete compartido ``swarm`` desde la raíz del proyecto.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-sbot4_node = robot.getFromDef("SBOT4")
-sbot4_translation_field = sbot4_node.getField("translation")
+import numpy as np  # noqa: E402
+from controller import Supervisor  # noqa: E402
 
-sbot5_node = robot.getFromDef("SBOT5")
-sbot5_translation_field = sbot5_node.getField("translation")
-
-sbot6_node = robot.getFromDef("SBOT6")
-sbot6_translation_field = sbot6_node.getField("translation")
+from swarm import config  # noqa: E402
+from swarm.fitness import compute_fitness  # noqa: E402
+from swarm.genetic_algorithm import GeneticAlgorithm  # noqa: E402
+from swarm.genome import decode_genome, random_genome  # noqa: E402
+from swarm.messages import MessageError, decode_velocity, encode_weights  # noqa: E402
+from swarm.storage import RunStorage  # noqa: E402
 
 
-
-N_individuos = 20
-generacion_actual = 0
-N_generaciones = 50
-
-lista_posiciones_inicio = [[-0.60, 0.60, 0], [-0.20, 0.60, 0], [0.20, 0.60, 0], [0.60, 0.60, 0], 
-                           [-0.60, 0.20, 0], [-0.20, 0.20, 0], [0.20, 0.20, 0], [0.60, 0.20, 0], 
-                           [-0.60, -0.20, 0], [-0.20, -0.20, 0], [0.20, -0.20, 0], [0.60, -0.20, 0], 
-                           [-0.60, -0.60, 0], [-0.20, -0.60, 0], [0.20, -0.60, 0], [0.60, -0.60, 0]]
+class SimulationStopped(Exception):
+    """Webots detuvo la simulación (por ejemplo, al cerrar o recargar el mundo)."""
 
 
-def string_to_float_tuple(velocity_string):
-    # Eliminar espacios en blanco y dividir por la coma
-    values = velocity_string.strip().split(',')
-    # Convertir cada parte a float
-    return (float(values[0]), float(values[1]))
+class SwarmSupervisor:
+    """Ejecuta episodios: coloca los robots, les envía pesos y mide el fitness.
 
-def simulation():
-    # Reiniciar el tiempo de simulación
-    simulation_time = 0  # Tiempo acumulado de simulación en milisegundos
-    log_interval = 5000  # Intervalo de registro en milisegundos (5 segundos)
-    simulation_duration = 90000  # Duración total de la simulación en milisegundos (1.5 minutos)
-    next_log_time = log_interval  # Tiempo de registro de la siguiente posición
-        # Reiniciar las posiciones de los bots
-    sbot1_position = []
-    sbot2_position = []
-    sbot3_position = []
-    sbot4_position = []
-    sbot5_position = []
-    sbot6_position = []
+    Attributes:
+        supervisor (controller.Supervisor): Interfaz de supervisor de Webots.
+        timestep (int): Paso de simulación (ms).
+        robot_nodes (list[controller.Node]): Nodos de los robots, en el orden de
+            ``config.ROBOT_DEFS``.
+        episode (int): Número del último episodio iniciado.
+    """
 
-    sbot1_velocity = []
-    sbot2_velocity = []
-    sbot3_velocity = []
-    sbot4_velocity = []
-    sbot5_velocity = []
-    sbot6_velocity = []
+    def __init__(self):
+        """Obtiene los nodos de los robots y habilita la radio del supervisor.
+
+        Raises:
+            RuntimeError: Si algún ``DEF`` de ``config.ROBOT_DEFS`` no existe en el mundo.
+        """
+        self.supervisor = Supervisor()
+        self.timestep = int(self.supervisor.getBasicTimeStep())
+
+        self.robot_nodes = [self._get_robot_node(def_name) for def_name in config.ROBOT_DEFS]
+        self._translation_fields = [node.getField("translation") for node in self.robot_nodes]
+        self._rotation_fields = [node.getField("rotation") for node in self.robot_nodes]
+        self._index_by_name = {
+            node.getField("name").getSFString(): index
+            for index, node in enumerate(self.robot_nodes)
+        }
+
+        self.emitter = self.supervisor.getDevice(config.EMITTER_NAME)
+        self.receiver = self.supervisor.getDevice(config.RECEIVER_NAME)
+        self.receiver.enable(self.timestep)
+
+        self.episode = 0
+
+    def _get_robot_node(self, def_name):
+        """Busca un robot por su nombre DEF.
+
+        Args:
+            def_name (str): Nombre DEF del robot.
+
+        Returns:
+            controller.Node: Nodo del robot.
+
+        Raises:
+            RuntimeError: Si no existe.
+        """
+        node = self.supervisor.getFromDef(def_name)
+        if node is None:
+            raise RuntimeError(f"No existe un robot con DEF {def_name} en el mundo.")
+        return node
+
+    def step(self):
+        """Avanza un paso de simulación.
+
+        Raises:
+            SimulationStopped: Si Webots terminó la simulación.
+        """
+        if self.supervisor.step(self.timestep) == -1:
+            raise SimulationStopped
+
+    def pause(self):
+        """Pone la simulación en pausa."""
+        self.supervisor.simulationSetMode(Supervisor.SIMULATION_MODE_PAUSE)
+
+    def evaluate(self, weights, rng):
+        """Calcula el fitness de unos pesos promediando varios episodios.
+
+        Args:
+            weights (numpy.ndarray): Pesos de la red que usarán todos los robots.
+            rng (numpy.random.Generator): Generador para las posiciones iniciales.
+
+        Returns:
+            float: Fitness promedio de ``config.TRIALS_PER_INDIVIDUAL`` episodios.
+        """
+        return float(np.mean([
+            self.run_episode(weights, rng) for _ in range(config.TRIALS_PER_INDIVIDUAL)
+        ]))
+
+    def run_episode(self, weights, rng):
+        """Simula un episodio completo y devuelve su fitness.
+
+        Args:
+            weights (numpy.ndarray): Pesos de la red que usarán todos los robots.
+            rng (numpy.random.Generator): Generador para las posiciones iniciales.
+
+        Returns:
+            float: Fitness del episodio.
+
+        Raises:
+            SimulationStopped: Si Webots terminó la simulación.
+        """
+        self.episode += 1
+        self._place_robots(rng)
+        self.emitter.send(encode_weights(self.episode, weights))
+
+        robot_count = len(self.robot_nodes)
+        latest_velocities = np.zeros((robot_count, 2))
+        position_samples = []
+        velocity_samples = []
+
+        elapsed = 0
+        next_sample = config.SAMPLE_INTERVAL_MS
+        while elapsed < config.EPISODE_DURATION_MS:
+            self.step()
+            elapsed += self.timestep
+            self._update_velocities(latest_velocities)
+            if elapsed >= next_sample:
+                next_sample += config.SAMPLE_INTERVAL_MS
+                position_samples.append([field.getSFVec3f() for field in self._translation_fields])
+                velocity_samples.append(latest_velocities.copy())
+
+        # Las muestras se guardan como (instantes, robots, ...); fitness espera (robots, instantes, ...).
+        positions = np.transpose(np.array(position_samples), (1, 0, 2))
+        velocities = np.transpose(np.array(velocity_samples), (1, 0, 2))
+        return compute_fitness(positions, velocities)
+
+    def _place_robots(self, rng):
+        """Coloca cada robot en una celda distinta de la cuadrícula con orientación aleatoria.
+
+        Args:
+            rng (numpy.random.Generator): Generador de números aleatorios.
+        """
+        self.supervisor.simulationResetPhysics()
+        cells = rng.choice(len(config.START_POSITIONS), size=len(self.robot_nodes), replace=False)
+        for node, translation, rotation, cell in zip(
+            self.robot_nodes, self._translation_fields, self._rotation_fields, cells
+        ):
+            translation.setSFVec3f(list(config.START_POSITIONS[cell]))
+            rotation.setSFRotation([0.0, 0.0, 1.0, float(rng.uniform(0.0, 2 * np.pi))])
+            node.resetPhysics()
+
+    def _update_velocities(self, latest_velocities):
+        """Lee los reportes de los robots y actualiza la última velocidad de cada uno.
+
+        Se ignoran los reportes de episodios anteriores (enviados antes de que el
+        robot recibiera los pesos nuevos) y los mensajes mal formados.
+
+        Args:
+            latest_velocities (numpy.ndarray): Matriz ``(robots, 2)`` que se actualiza.
+        """
+        while self.receiver.getQueueLength() > 0:
+            message = self.receiver.getString()
+            self.receiver.nextPacket()
+            try:
+                report = decode_velocity(message)
+            except MessageError as error:
+                print(f"Mensaje de velocidad ignorado: {error}", file=sys.stderr)
+                continue
+            index = self._index_by_name.get(report.robot_name)
+            if report.episode == self.episode and index is not None:
+                latest_velocities[index] = (report.left, report.right)
 
 
-    # Bucle de simulación
-    while robot.step(timestep) != -1 and simulation_time < simulation_duration:
-        # Registrar posiciones cada 5 segundos
-        if simulation_time >= next_log_time:
-            next_log_time += log_interval
-            sbot1_position.append(sbot1_translation_field.getSFVec3f())
-            sbot2_position.append(sbot2_translation_field.getSFVec3f())
-            sbot3_position.append(sbot3_translation_field.getSFVec3f())
-            sbot4_position.append(sbot4_translation_field.getSFVec3f())
-            sbot5_position.append(sbot5_translation_field.getSFVec3f())
-            sbot6_position.append(sbot6_translation_field.getSFVec3f())
+def start_or_resume_run():
+    """Prepara la corrida de evolución.
 
-            # Aquí se deberían de guardar las velocidades de los robots
-            vel_str_1 = sbot1_node.getField("customData").getSFString()[10:]
-            sbot1_velocity.append(string_to_float_tuple(vel_str_1))
-            vel_str_2 = sbot2_node.getField("customData").getSFString()[10:]
-            sbot2_velocity.append(string_to_float_tuple(vel_str_2))
-            vel_str_3 = sbot3_node.getField("customData").getSFString()[10:]
-            sbot3_velocity.append(string_to_float_tuple(vel_str_3))
-            vel_str_4 = sbot4_node.getField("customData").getSFString()[10:]
-            sbot4_velocity.append(string_to_float_tuple(vel_str_4))
-            vel_str_5 = sbot5_node.getField("customData").getSFString()[10:]
-            sbot5_velocity.append(string_to_float_tuple(vel_str_5))
-            vel_str_6 = sbot6_node.getField("customData").getSFString()[10:]
-            sbot6_velocity.append(string_to_float_tuple(vel_str_6))
-            
-        # Incrementar el tiempo de simulación
-        simulation_time += timestep
+    Si ``config.RESUME_RUN`` tiene un nombre, continúa esa corrida desde la última
+    población guardada; si no, crea una corrida nueva con una población aleatoria.
 
-    list_sbot_positions = [sbot1_position, sbot2_position, sbot3_position, sbot4_position, sbot5_position, sbot6_position]
-    list_vel_sbots = [sbot1_velocity, sbot2_velocity, sbot3_velocity, sbot4_velocity, sbot5_velocity, sbot6_velocity]
-    # Retornar las posiciones registradas
-    return list_sbot_positions, list_vel_sbots
+    Returns:
+        tuple[RunStorage, int, list[numpy.ndarray]]: La corrida, la generación con
+        la que se empieza y su población.
 
+    Raises:
+        FileNotFoundError: Si la corrida a continuar no existe o no tiene poblaciones.
+        ValueError: Si los parámetros actuales no son compatibles con esa corrida.
+    """
+    settings = config.as_dict()
 
-if generacion_actual == 0:
-    # Generar poblaciones iniciales para sbots
-    poblacion = [np.random.randint(0, 2, 312) for _ in range(N_individuos)] 
+    if config.RESUME_RUN:
+        storage = RunStorage.open(config.RESULTS_DIR / config.RESUME_RUN)
+        storage.check_compatible(settings)
+        generation = storage.last_generation()
+        if generation is None:
+            raise FileNotFoundError(f"La corrida {config.RESUME_RUN} no tiene poblaciones guardadas.")
+        storage.discard_results_from(generation)
+        print(f"Continuando la corrida {storage.path.name} desde la generación {generation}.")
+        return storage, generation, storage.load_population(generation)
 
-else:   
-    # Cargar poblaciones de archivos
-    poblacion = tools.cargar_poblacion(generacion_actual, N_individuos)
-
-# Iniciar simulación
-for generacion in range(generacion_actual, N_generaciones):
-    pob_fit_gen = []
-    print(f"Generación {generacion+1}/{N_generaciones}")
-    i = 1
-    for genes in poblacion:
-        robot.simulationResetPhysics()
-
-        # Pasar los genes a los robots usando customData
-        sbot1_node.getField("customData").setSFString("genes" + ",".join(map(str, genes)))
-        sbot2_node.getField("customData").setSFString("genes" + ",".join(map(str, genes)))
-        sbot3_node.getField("customData").setSFString("genes" + ",".join(map(str, genes)))
-        sbot4_node.getField("customData").setSFString("genes" + ",".join(map(str, genes)))
-        sbot5_node.getField("customData").setSFString("genes" + ",".join(map(str, genes)))
-        sbot6_node.getField("customData").setSFString("genes" + ",".join(map(str, genes)))
-        
-        indices = np.random.choice(len(lista_posiciones_inicio), 6, replace=False)
-
-        sbot1_translation_field.setSFVec3f(lista_posiciones_inicio[indices[0]])
-        sbot2_translation_field.setSFVec3f(lista_posiciones_inicio[indices[1]])
-        sbot3_translation_field.setSFVec3f(lista_posiciones_inicio[indices[2]])
-        sbot4_translation_field.setSFVec3f(lista_posiciones_inicio[indices[3]])
-        sbot5_translation_field.setSFVec3f(lista_posiciones_inicio[indices[4]])
-        sbot6_translation_field.setSFVec3f(lista_posiciones_inicio[indices[5]])
-
-        # reestablecer la rotación de los robots por si se han movido
-        sbot1_node.getField("rotation").setSFRotation([0, 0, 1, np.random.uniform(0, 2*np.pi)])
-        sbot2_node.getField("rotation").setSFRotation([0, 0, 1, np.random.uniform(0, 2*np.pi)])
-        sbot3_node.getField("rotation").setSFRotation([0, 0, 1, np.random.uniform(0, 2*np.pi)])
-        sbot4_node.getField("rotation").setSFRotation([0, 0, 1, np.random.uniform(0, 2*np.pi)])
-        sbot5_node.getField("rotation").setSFRotation([0, 0, 1, np.random.uniform(0, 2*np.pi)])
-        sbot6_node.getField("rotation").setSFRotation([0, 0, 1, np.random.uniform(0, 2*np.pi)])
+    seed = config.SEED if config.SEED is not None else int(np.random.default_rng().integers(2**32))
+    storage = RunStorage.create(config.RESULTS_DIR, settings, seed, config.RUN_NAME)
+    rng = np.random.default_rng(seed)
+    population = [random_genome(rng) for _ in range(config.POPULATION_SIZE)]
+    storage.save_population(0, population)
+    print(f"Corrida nueva {storage.path.name} (semilla {seed}).")
+    return storage, 0, population
 
 
-        # Iniciar simulación
-        print(f"    Simulación {i}")
-        list_coord_sbots,list_vel_sbots = simulation()
-        
-        # Calcular fitness
-        fitness_value = fitness.calcular_fitness(list_coord_sbots, list_vel_sbots)
-        print(f"    Fitness: {fitness_value}")
-        pob_fit_gen.append({'fitness': fitness_value, 'genes': genes})
-        i += 1
+def run_evolution(swarm):
+    """Evoluciona la población hasta ``config.GENERATIONS`` generaciones.
+
+    Cada generación usa su propio generador aleatorio, derivado de la semilla de
+    la corrida y del número de generación, así que continuar una corrida produce
+    la misma secuencia aleatoria que si no se hubiera interrumpido.
+
+    Args:
+        swarm (SwarmSupervisor): Supervisor que ejecuta los episodios.
+    """
+    storage, start_generation, population = start_or_resume_run()
+    try:
+        best_fitness = storage.load_best()["fitness"]
+    except FileNotFoundError:
+        best_fitness = -np.inf
+
+    for generation in range(start_generation, config.GENERATIONS):
+        rng = np.random.default_rng([storage.seed, generation + 1])
+        print(f"Generación {generation + 1}/{config.GENERATIONS}")
+
+        fitnesses = []
+        for index, genome in enumerate(population):
+            weights = decode_genome(genome)
+            fitness = swarm.evaluate(weights, rng)
+            fitnesses.append(fitness)
+            print(f"    Individuo {index + 1}/{len(population)}: fitness {fitness:.4f}")
+
+            if fitness > best_fitness:
+                best_fitness = fitness
+                storage.save_best(genome, weights, fitness, generation, index)
+
+        storage.save_generation_fitness(generation, fitnesses)
+        print(f"    Mejor {max(fitnesses):.4f} · promedio {np.mean(fitnesses):.4f}")
+
+        algorithm = GeneticAlgorithm(rng)
+        population = algorithm.next_generation(population, fitnesses)
+        storage.save_population(generation + 1, population)
+
+    print(f"Evolución terminada. Resultados en {storage.path}")
 
 
-    # Crear algoritmos genéticos
-    alggenetico= GeneticAlgorithm(pob_fit_gen)
-    
-    # Evolucionar poblaciones
-    poblacion = alggenetico.evolucion()
+def run_replay(swarm):
+    """Simula el mejor individuo de una corrida sin evolucionar.
 
-    # Guardar poblaciones
-    tools.guardar_poblacion(generacion+1, poblacion)
+    Args:
+        swarm (SwarmSupervisor): Supervisor que ejecuta los episodios.
+
+    Raises:
+        FileNotFoundError: Si no hay corrida o no tiene ``best.json``.
+        ValueError: Si los pesos guardados no corresponden a la red actual.
+    """
+    if config.REPLAY_RUN:
+        path = config.RESULTS_DIR / config.REPLAY_RUN
+    else:
+        path = RunStorage.latest_run(config.RESULTS_DIR)
+    best = RunStorage.open(path).load_best()
+
+    weights = best["weights"]
+    if weights.size != config.WEIGHT_COUNT:
+        raise ValueError(
+            f"El mejor individuo de {path.name} tiene {weights.size} pesos y la red actual "
+            f"espera {config.WEIGHT_COUNT}."
+        )
+
+    print(
+        f"Reproduciendo el mejor individuo de {path.name}: generación {best['generation']}, "
+        f"individuo {best['individual']}, fitness {best['fitness']:.4f}."
+    )
+    rng = np.random.default_rng()
+    episode = 0
+    while config.REPLAY_EPISODES is None or episode < config.REPLAY_EPISODES:
+        episode += 1
+        print(f"    Episodio {episode}: fitness {swarm.run_episode(weights, rng):.4f}")
+
+
+def main():
+    """Punto de entrada del controlador.
+
+    Raises:
+        ValueError: Si ``config.MODE`` no es ``"evolve"`` ni ``"replay"``.
+    """
+    modes = {"evolve": run_evolution, "replay": run_replay}
+    if config.MODE not in modes:
+        raise ValueError(f"MODE desconocido: {config.MODE!r}. Opciones: {tuple(modes)}.")
+
+    swarm = SwarmSupervisor()
+    try:
+        modes[config.MODE](swarm)
+    except SimulationStopped:
+        return
+    swarm.pause()
+
+
+if __name__ == "__main__":
+    main()
